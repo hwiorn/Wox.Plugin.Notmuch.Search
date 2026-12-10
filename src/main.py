@@ -1,0 +1,673 @@
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from email import message_from_string
+from email.header import decode_header
+from typing import Any
+
+from wox_plugin import (
+    ActionContext,
+    Context,
+    Plugin,
+    PluginInitParams,
+    PublicAPI,
+    Query,
+    Result,
+    ResultAction,
+    WoxImage,
+    WoxImageType,
+    WoxPreview,
+    WoxPreviewType,
+)
+
+
+class NotmuchSearchPlugin(Plugin):
+    api: PublicAPI
+    profiles: list[dict[str, str]]
+    max_lines: int
+    notmuch_cmd: str | None
+    wkhtmltopdf_cmd: str | None
+
+    async def init(self, ctx: Context, init_params: PluginInitParams) -> None:
+        self.api = init_params.api
+
+        # Initialize all attributes with default values first
+        self.profiles = []
+        self.notmuch_cmd = None
+        self.wkhtmltopdf_cmd = None
+        self.max_lines = 10
+
+        # Load notmuch configuration from settings
+        try:
+            config_json = await self.api.get_setting(ctx, "notmuch_config")
+            config = json.loads(config_json)
+
+            notmuch_path_config = config.get("notmuch-path", "")
+            wkhtmltopdf_path_config = config.get("wkhtmltopdf-path", "")
+
+            # Find notmuch command
+            self.notmuch_cmd = self._find_command(notmuch_path_config, "notmuch")
+
+            # Find wkhtmltopdf command
+            self.wkhtmltopdf_cmd = self._find_command(wkhtmltopdf_path_config, "wkhtmltopdf")
+
+            # Load profiles
+            profiles = config.get("profiles", [])
+            # Filter out profiles without notmuch-config
+            self.profiles = [p for p in profiles if p.get("notmuch-config")]
+        except (json.JSONDecodeError, Exception):
+            # If config fails to load, leave defaults (will show error in query)
+            pass
+
+    def _find_command(self, config_path: str, command_name: str) -> str | None:
+        """Find command using configured path or shutil.which
+
+        Args:
+            config_path: Path from configuration (can be empty)
+            command_name: Command name to search for
+
+        Returns:
+            Full path to command or None if not found
+        """
+        # Expand path if provided
+        if config_path and config_path.strip():
+            expanded_path = os.path.expanduser(os.path.expandvars(config_path))
+            if os.path.isfile(expanded_path) and os.access(expanded_path, os.X_OK):
+                return expanded_path
+            # If path was provided but not valid, don't fall back to PATH search
+            # This makes it clear that the configured path is wrong
+            return None
+
+        # Use shutil.which to find in PATH
+        return shutil.which(command_name)
+
+    def _expand_path(self, path: str) -> str:
+        """Expand ~ and environment variables in path"""
+        return os.path.expanduser(os.path.expandvars(path))
+
+    def _has_notmuch_prefix(self, query: str) -> bool:
+        """Check if query has notmuch search prefixes"""
+        prefixes = ["subject:", "from:", "to:", "tag:", "date:", "id:", "thread:", "path:", "folder:", "mimetype:", "attachment:", "body:"]
+        query_lower = query.lower()
+        return any(prefix in query_lower for prefix in prefixes)
+
+    def _format_query(self, query: str) -> str:
+        """Format query with subject: and body: if no prefix is present"""
+        if self._has_notmuch_prefix(query):
+            return query
+
+        # Add subject: and body: prefixes
+        return f'subject:"{query}" or body:"{query}"'
+
+    def _search_notmuch(self, profile: dict[str, str], query: str, limit: int) -> list[dict[str, Any]]:
+        """Execute notmuch search for a single profile"""
+        config_path = self._expand_path(profile["notmuch-config"])
+        profile_name = profile.get("profile", "Default")
+
+        # Check if notmuch command is available
+        if not self.notmuch_cmd:
+            return [{"error": True, "profile": profile_name, "message": "Notmuch command not found. Please install notmuch."}]
+
+        # Check if config file exists
+        if not os.path.exists(config_path):
+            return [{"error": True, "profile": profile_name, "message": f"Config file not found: {config_path}"}]
+
+        # Format the query
+        formatted_query = self._format_query(query)
+
+        # Build notmuch command
+        cmd = [self.notmuch_cmd, "--config", config_path, "search", "--limit", str(limit), "--format=text", formatted_query]
+
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
+
+            if result.returncode != 0:
+                return [{"error": True, "profile": profile_name, "message": f"Notmuch search failed: {result.stderr}"}]
+
+            # Parse results
+            results = []
+            for line in result.stdout.strip().split("\n"):
+                if not line.strip():
+                    continue
+
+                parsed = self._parse_notmuch_line(line, profile_name, config_path)
+                if parsed:
+                    results.append(parsed)
+
+            return results
+
+        except FileNotFoundError:
+            return [{"error": True, "profile": profile_name, "message": "Notmuch command not found. Please install notmuch."}]
+        except subprocess.TimeoutExpired:
+            return [{"error": True, "profile": profile_name, "message": "Notmuch search timed out"}]
+        except Exception as e:
+            return [{"error": True, "profile": profile_name, "message": f"Error: {str(e)}"}]
+
+    def _parse_notmuch_line(self, line: str, profile: str, config_path: str) -> dict[str, Any] | None:
+        """Parse a single line from notmuch search output
+
+        Format: thread:ID DATE [COUNT] SENDER; SUBJECT; (TAGS)
+        Example: thread:0000000000000001   2024-01-01 [1/1] John Doe; Meeting tomorrow; (inbox unread)
+        """
+        if not line.startswith("thread:"):
+            return None
+
+        try:
+            # Extract thread ID
+            thread_id = line.split()[0]
+
+            # Extract date (after thread ID, 13 characters starting from position 24)
+            date = line[24:37].strip() if len(line) > 37 else ""
+
+            # Find the rest after date
+            rest = line[37:].strip() if len(line) > 37 else ""
+
+            # Parse [count] sender; subject; (tags)
+            # Find [count]
+            count_match = re.search(r"\[([^\]]+)\]", rest)
+            count = count_match.group(1) if count_match else ""
+
+            # Find parts separated by semicolons
+            parts = rest.split(";")
+
+            # Extract sender (after count, before first semicolon)
+            if count_match:
+                sender_start = count_match.end()
+                sender = parts[0][sender_start - rest.index(parts[0]) :].strip() if parts else ""
+            else:
+                sender = parts[0].strip() if parts else ""
+
+            # Extract subject (between first and second semicolon)
+            subject = parts[1].strip() if len(parts) > 1 else ""
+
+            # Extract tags (after last semicolon, in parentheses)
+            tags = ""
+            if len(parts) > 2:
+                tags_match = re.search(r"\(([^)]*)\)", parts[2])
+                tags = tags_match.group(1) if tags_match else ""
+
+            return {
+                "error": False,
+                "profile": profile,
+                "config_path": config_path,
+                "thread_id": thread_id,
+                "date": date,
+                "count": count,
+                "sender": sender,
+                "subject": subject,
+                "tags": tags,
+            }
+
+        except Exception:
+            return None
+
+    def _get_email_body(self, config_path: str, thread_id: str) -> str:
+        """Get email body text for preview
+
+        Args:
+            config_path: Path to notmuch config
+            thread_id: Thread ID to fetch
+
+        Returns:
+            Email body text (limited to 5000 chars)
+        """
+        if not self.notmuch_cmd:
+            return "Notmuch command not found"
+
+        try:
+            cmd = [self.notmuch_cmd, "--config", config_path, "show", "--format=text", thread_id]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+
+            if result.returncode != 0:
+                return f"Failed to fetch email: {result.stderr}"
+
+            # Limit to 5000 characters for preview
+            body = result.stdout[:5000]
+            if len(result.stdout) > 5000:
+                body += "\n\n... (truncated)"
+
+            return body
+        except subprocess.TimeoutExpired:
+            return "Email fetch timed out"
+        except Exception as e:
+            return f"Error fetching email: {str(e)}"
+
+    async def open_path_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Open the email in notmuch show"""
+        thread_id = action_context.context_data.get("thread_id", "")
+        config_path = action_context.context_data.get("config_path", "")
+
+        if not thread_id or not config_path:
+            await self.api.notify(ctx, "Error: Missing thread ID or config path")
+            return
+
+        try:
+            # Use notmuch show to display the email
+            cmd = [self.notmuch_cmd or "notmuch", "--config", config_path, "show", "--format=text", thread_id]
+
+            result = subprocess.run(cmd, capture_output=True, text=True)
+
+            if result.returncode != 0:
+                await self.api.notify(ctx, f"Failed to show email: {result.stderr}")
+                return
+
+            # Save to temporary file and open
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+                f.write(result.stdout)
+                temp_path = f.name
+
+            # Open with default text editor
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.Popen(["open", temp_path])
+            elif system == "Linux":
+                subprocess.Popen(["xdg-open", temp_path])
+            elif system == "Windows":
+                os.startfile(temp_path)  # type: ignore[attr-defined]
+
+        except Exception as e:
+            await self.api.notify(ctx, f"Error opening email: {str(e)}")
+
+    async def copy_path_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Copy the thread ID to clipboard"""
+        thread_id = action_context.context_data.get("thread_id", "")
+
+        if not thread_id:
+            await self.api.notify(ctx, "Error: Missing thread ID")
+            return
+
+        system = platform.system()
+
+        try:
+            if system == "Darwin":  # macOS
+                subprocess.run(["pbcopy"], input=thread_id.encode(), check=True)
+            elif system == "Linux":
+                try:
+                    subprocess.run(["xclip", "-selection", "clipboard"], input=thread_id.encode(), check=True)
+                except FileNotFoundError:
+                    subprocess.run(["xsel", "--clipboard", "--input"], input=thread_id.encode(), check=True)
+            elif system == "Windows":
+                subprocess.run(["clip"], input=thread_id.encode(), check=True)
+
+            await self.api.notify(ctx, "Thread ID copied to clipboard")
+        except Exception as e:
+            await self.api.notify(ctx, f"Failed to copy thread ID: {str(e)}")
+
+    def _clean_filename(self, filename: str) -> str:
+        """Clean filename for use in file paths"""
+        # Remove or replace invalid characters
+        cleaned = re.sub(r"[:;\t\n\r /\\_]+", "-", filename)
+        # Remove quotes and parentheses
+        cleaned = re.sub(r"[\'\"()\[\]]+", "", cleaned)
+        return cleaned
+
+    def _html2pdf(self, infile: str, outfile: str) -> tuple[bool, str]:
+        """Convert HTML file to PDF using wkhtmltopdf
+
+        Returns:
+            Tuple of (success, error_message)
+        """
+        if not self.wkhtmltopdf_cmd:
+            return False, "wkhtmltopdf command not found"
+
+        try:
+            result = subprocess.run(
+                [
+                    self.wkhtmltopdf_cmd,
+                    "--quiet",
+                    "--enable-local-file-access",
+                    "--encoding",
+                    "utf-8",
+                    infile,
+                    outfile,
+                ],
+                capture_output=True,
+                timeout=30.0,
+            )
+
+            if result.returncode == 0:
+                return True, ""
+            else:
+                error_msg = result.stderr.decode("utf-8", errors="ignore") if result.stderr else "Unknown error"
+                return False, f"wkhtmltopdf failed: {error_msg}"
+        except subprocess.TimeoutExpired:
+            return False, "wkhtmltopdf timed out after 30 seconds"
+        except Exception as e:
+            return False, f"wkhtmltopdf error: {str(e)}"
+
+    def _decode_header(self, header_value: str) -> str:
+        """Decode email header that might be encoded"""
+        if not header_value:
+            return ""
+
+        decoded_parts = []
+        for part, encoding in decode_header(header_value):
+            if isinstance(part, bytes):
+                try:
+                    decoded_parts.append(part.decode(encoding or "utf-8", errors="replace"))
+                except Exception:
+                    decoded_parts.append(part.decode("utf-8", errors="replace"))
+            else:
+                decoded_parts.append(part)
+        return "".join(decoded_parts)
+
+    def _extract_email_html(self, config_path: str, thread_id: str) -> tuple[str, str] | None:
+        """Extract HTML content and subject from email"""
+        try:
+            # Get raw email
+            cmd = [self.notmuch_cmd or "notmuch", "--config", config_path, "show", "--format=raw", thread_id]
+
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
+
+            if result.returncode != 0:
+                return None
+
+            raw_email = result.stdout
+
+            # Parse email using email library
+            msg = message_from_string(raw_email)
+
+            # Extract subject
+            subject = self._decode_header(msg.get("Subject", "No Subject"))
+
+            # Find HTML part
+            html_content = None
+
+            if msg.is_multipart():
+                for part in msg.walk():
+                    content_type = part.get_content_type()
+                    if content_type == "text/html":
+                        payload = part.get_payload(decode=True)
+                        if payload and isinstance(payload, bytes):
+                            charset = part.get_content_charset() or "utf-8"
+                            try:
+                                html_content = payload.decode(charset, errors="replace")
+                            except Exception:
+                                html_content = payload.decode("utf-8", errors="replace")
+                        break
+            else:
+                # Single part message
+                if msg.get_content_type() == "text/html":
+                    payload = msg.get_payload(decode=True)
+                    if payload and isinstance(payload, bytes):
+                        charset = msg.get_content_charset() or "utf-8"
+                        try:
+                            html_content = payload.decode(charset, errors="replace")
+                        except Exception:
+                            html_content = payload.decode("utf-8", errors="replace")
+
+            # If no HTML part found, convert text to HTML
+            if not html_content:
+                text_content = None
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        if part.get_content_type() == "text/plain":
+                            payload = part.get_payload(decode=True)
+                            if payload and isinstance(payload, bytes):
+                                charset = part.get_content_charset() or "utf-8"
+                                try:
+                                    text_content = payload.decode(charset, errors="replace")
+                                except Exception:
+                                    text_content = payload.decode("utf-8", errors="replace")
+                            break
+                else:
+                    payload = msg.get_payload(decode=True)
+                    if payload and isinstance(payload, bytes):
+                        charset = msg.get_content_charset() or "utf-8"
+                        try:
+                            text_content = payload.decode(charset, errors="replace")
+                        except Exception:
+                            text_content = payload.decode("utf-8", errors="replace")
+
+                if text_content:
+                    # Escape HTML characters
+                    import html as html_module
+
+                    escaped_text = html_module.escape(text_content)
+                    html_content = f"<html><head><meta charset='utf-8'></head><body><pre>{escaped_text}</pre></body></html>"
+                else:
+                    # Last resort - use raw email
+                    import html as html_module
+
+                    escaped_text = html_module.escape(raw_email)
+                    html_content = f"<html><head><meta charset='utf-8'></head><body><pre>{escaped_text}</pre></body></html>"
+
+            return html_content, subject
+
+        except Exception as e:
+            # Return error as HTML
+            return f"<html><body><pre>Error extracting email: {str(e)}</pre></body></html>", "Error"
+
+    async def open_mail_as_pdf_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Convert email to PDF and open it"""
+        thread_id = action_context.context_data.get("thread_id", "")
+        config_path = action_context.context_data.get("config_path", "")
+        date = action_context.context_data.get("date", "")
+        subject = action_context.context_data.get("subject", "No Subject")
+
+        if not thread_id or not config_path:
+            await self.api.notify(ctx, "Error: Missing thread ID or config path")
+            return
+
+        try:
+            # Check if wkhtmltopdf is available
+            if not self.wkhtmltopdf_cmd:
+                await self.api.notify(ctx, "wkhtmltopdf not found. Please set wkhtmltopdf-path in settings.")
+                return
+
+            # Extract email content
+            email_data = self._extract_email_html(config_path, thread_id)
+
+            if not email_data:
+                await self.api.notify(ctx, "Failed to extract email content")
+                return
+
+            html_content, extracted_subject = email_data
+            subject = extracted_subject or subject
+
+            # Create temporary HTML file
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".html", delete=False, encoding="utf-8") as f:
+                f.write(html_content)
+                temp_html = f.name
+
+            # Create PDF filename
+            clean_subject = self._clean_filename(subject.lower())
+            clean_date = self._clean_filename(date)
+            pdf_filename = f"{clean_date}_{clean_subject}.pdf"
+
+            # Create PDF in /tmp directory
+            pdf_path = os.path.join("/tmp", pdf_filename)
+
+            # Convert to PDF
+            success, error_msg = self._html2pdf(temp_html, pdf_path)
+
+            # Clean up HTML file
+            os.unlink(temp_html)
+
+            if not success:
+                await self.api.notify(ctx, f"PDF conversion failed: {error_msg}")
+                return
+
+            # Open PDF
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.Popen(["open", pdf_path])
+            elif system == "Linux":
+                subprocess.Popen(["xdg-open", pdf_path])
+            elif system == "Windows":
+                os.startfile(pdf_path)  # type: ignore[attr-defined]
+
+            await self.api.notify(ctx, f"PDF created: {pdf_path}")
+
+        except Exception as e:
+            await self.api.notify(ctx, f"Error creating PDF: {str(e)}")
+
+    async def query(self, ctx: Context, query: Query) -> list[Result]:
+        results: list[Result] = []
+        search_term = query.search.strip() if query.search else ""
+
+        # Return empty results if search term is empty
+        if not search_term:
+            return results
+
+        # Check if notmuch is installed
+        if not self.notmuch_cmd:
+            results.append(
+                Result(
+                    title="Notmuch not found",
+                    sub_title="Please set notmuch-path in plugin settings or install notmuch in PATH",
+                    icon=WoxImage(
+                        image_type=WoxImageType.RELATIVE,
+                        image_data="image/app.png",
+                    ),
+                )
+            )
+            return results
+
+        # Check if profiles are configured
+        if not self.profiles:
+            results.append(
+                Result(
+                    title="No profiles configured",
+                    sub_title="Please configure notmuch profiles in plugin settings",
+                    icon=WoxImage(
+                        image_type=WoxImageType.RELATIVE,
+                        image_data="image/app.png",
+                    ),
+                )
+            )
+            return results
+
+        # Calculate per-profile limit
+        per_profile_limit = self.max_lines
+
+        # Search in parallel for all profiles
+        all_results = []
+
+        with ThreadPoolExecutor(max_workers=len(self.profiles)) as executor:
+            futures = {executor.submit(self._search_notmuch, profile, search_term, per_profile_limit): profile for profile in self.profiles}
+
+            for future in as_completed(futures):
+                profile_results = future.result()
+                all_results.extend(profile_results)
+
+        # Process results
+        for item in all_results[: self.max_lines]:
+            if item.get("error"):
+                results.append(
+                    Result(
+                        title=f"[{item['profile']}] Error",
+                        sub_title=item["message"],
+                        icon=WoxImage(
+                            image_type=WoxImageType.RELATIVE,
+                            image_data="image/app.png",
+                        ),
+                    )
+                )
+            else:
+                # Format result
+                profile = item["profile"]
+                subject = item["subject"]
+                sender = item["sender"]
+                date = item["date"]
+                tags = item["tags"]
+
+                title = f"[{profile}] {subject}"
+
+                subtitle_parts = []
+                if sender:
+                    subtitle_parts.append(f"From: {sender}")
+                if date:
+                    subtitle_parts.append(f"Date: {date}")
+                if tags:
+                    subtitle_parts.append(f"Tags: ({tags})")
+
+                sub_title = " | ".join(subtitle_parts)
+
+                # Build actions
+                action_context_data = {
+                    "thread_id": item["thread_id"],
+                    "config_path": item["config_path"],
+                    "subject": subject,
+                    "date": date,
+                }
+                actions = [
+                    ResultAction(
+                        name="Open path",
+                        action=self.open_path_action,
+                        is_default=True,
+                        context_data=action_context_data,
+                    ),
+                    ResultAction(
+                        name="Copy path",
+                        action=self.copy_path_action,
+                        context_data=action_context_data,
+                    ),
+                    ResultAction(
+                        name="Open mail as PDF",
+                        action=self.open_mail_as_pdf_action,
+                        context_data=action_context_data,
+                    ),
+                ]
+
+                # Get email body for preview
+                try:
+                    email_body = self._get_email_body(item["config_path"], item["thread_id"])
+                except Exception as e:
+                    email_body = f"Error fetching email body: {str(e)}"
+
+                # Build preview properties
+                preview_properties = {
+                    "Profile": profile,
+                    "Thread ID": item["thread_id"],
+                }
+                if sender:
+                    preview_properties["From"] = sender
+                if date:
+                    preview_properties["Date"] = date
+                if tags:
+                    preview_properties["Tags"] = tags
+
+                # Create preview
+                preview = WoxPreview(
+                    preview_type=WoxPreviewType.TEXT,
+                    preview_data=email_body,
+                    preview_properties=preview_properties,
+                )
+
+                # Create result
+                result = Result(
+                    title=title,
+                    sub_title=sub_title,
+                    icon=WoxImage(
+                        image_type=WoxImageType.RELATIVE,
+                        image_data="image/app.png",
+                    ),
+                    preview=preview,
+                    actions=actions,
+                )
+
+                results.append(result)
+
+        # If no results found
+        if not results:
+            results.append(
+                Result(
+                    title="No emails found",
+                    sub_title=f"No results for query: {search_term}",
+                    icon=WoxImage(
+                        image_type=WoxImageType.RELATIVE,
+                        image_data="image/app.png",
+                    ),
+                )
+            )
+
+        return results
+
+
+plugin = NotmuchSearchPlugin()

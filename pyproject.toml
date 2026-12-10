@@ -1,0 +1,21 @@
+[project]
+name = "notmuch_search"
+version = "0.1.0"
+description = "Searching emails using notmuch"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "wox-plugin==0.0.97",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff",
+    "mypy"
+]
+
+[tool.ruff]
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

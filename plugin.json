@@ -1,0 +1,45 @@
+{
+  "Id": "0A507583-BB87-4BC1-B9AF-B46BB418722D",
+  "TriggerKeywords": [
+    "*",
+    "mail"
+  ],
+  "Name": "Notmuch email search",
+  "Description": "Search emails using notmuch",
+  "Author": "Tim Lee <hwiorn@gmail.com>",
+  "Version": "0.0.2",
+  "MinWoxVersion": "2.0.0",
+  "Runtime": "python",
+  "Website": "https://github.com/hwiorn/Wox.Plugin.Notmuch.Search",
+  "Entry": "NotmuchSearch/main.py",
+  "Icon": "relative:image/app.png",
+  "SupportedOS": [
+    "windows",
+    "linux",
+    "darwin"
+  ],
+    "Features": [
+    {
+      "Name": "resultPreviewWidthRatio",
+      "Params": {
+        "WidthRatio": "0.5"
+      }
+    }
+  ],
+  "SettingDefinitions": [
+    {
+      "Type": "textbox",
+      "Value": {
+        "Key": "notmuch_config",
+        "DefaultValue": "{\n  \"notmuch-path\": \"\",\n  \"wkhtmltopdf-path\": \"\",\n  \"profiles\": [\n    {\n      \"profile\": \"Default\",\n      \"notmuch-config\": \"~/.notmuch-config\"\n    },\n    {\n      \"profile\": \"PersonalMail #1\",\n      \"notmuch-config\": \"~/.personal-mail/personal@gmail.com.notmuch-config\"\n    },\n    {\n      \"profile\": \"BusinessMail #1\",\n      \"notmuch-config\": \"~/.bussiness-mail/timlee@coolcompany.com.notmuch-config\"\n    }\n  ]\n}",
+        "Label": "Notmuch Configuration",
+        "MaxLines": 25,
+        "Tooltip": "Notmuch configuration including command paths and profiles",
+        "Style": {
+          "PaddingRight": 10,
+          "Width": 500
+        }
+      }
+    }
+  ]
+}
