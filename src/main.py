@@ -74,17 +74,25 @@ class NotmuchSearchPlugin(Plugin):
         Returns:
             Full path to command or None if not found
         """
-        # Expand path if provided
+        # Expand path if provided; fall back to PATH / well-known locations on other OSes
         if config_path and config_path.strip():
             expanded_path = os.path.expanduser(os.path.expandvars(config_path))
             if os.path.isfile(expanded_path) and os.access(expanded_path, os.X_OK):
                 return expanded_path
-            # If path was provided but not valid, don't fall back to PATH search
-            # This makes it clear that the configured path is wrong
-            return None
 
-        # Use shutil.which to find in PATH
-        return shutil.which(command_name)
+        found = shutil.which(command_name)
+        if found:
+            return found
+
+        for candidate in (
+            f"/home/linuxbrew/.linuxbrew/bin/{command_name}",
+            f"/opt/homebrew/bin/{command_name}",
+            f"/usr/bin/{command_name}",
+            os.path.expanduser(f"~/.local/bin/{command_name}"),
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
 
     def _expand_path(self, path: str) -> str:
         """Expand ~ and environment variables in path"""
@@ -122,9 +130,10 @@ class NotmuchSearchPlugin(Plugin):
 
         # Build notmuch command
         cmd = [self.notmuch_cmd, "--config", config_path, "search", "--limit", str(limit), "--format=text", formatted_query]
+        env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, env=env)
 
             if result.returncode != 0:
                 return [{"error": True, "profile": profile_name, "message": f"Notmuch search failed: {result.stderr}"}]
@@ -221,7 +230,8 @@ class NotmuchSearchPlugin(Plugin):
 
         try:
             cmd = [self.notmuch_cmd, "--config", config_path, "show", "--format=text", thread_id]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+            env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, env=env)
 
             if result.returncode != 0:
                 return f"Failed to fetch email: {result.stderr}"
@@ -236,6 +246,85 @@ class NotmuchSearchPlugin(Plugin):
             return "Email fetch timed out"
         except Exception as e:
             return f"Error fetching email: {str(e)}"
+
+    def _search_contacts(self, profile: dict[str, str], query: str, limit: int) -> list[dict[str, Any]]:
+        """Execute notmuch address search for a single profile"""
+        config_path = self._expand_path(profile["notmuch-config"])
+        profile_name = profile.get("profile", "Default")
+
+        if not self.notmuch_cmd or not os.path.exists(config_path):
+            return []
+        if profile_name.lower() == "rss" or os.path.basename(config_path).startswith("feeds."):
+            return []
+
+        clean_query = query.strip()
+        notmuch_query = f'from:"{clean_query}" or to:"{clean_query}"' if clean_query else "*"
+        cmd = [
+            self.notmuch_cmd,
+            "--config",
+            config_path,
+            "address",
+            "--output=sender",
+            "--output=recipients",
+            "--deduplicate=address",
+            "--format=json",
+            notmuch_query,
+        ]
+        env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
+
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=6.0, env=env)
+            if result.returncode != 0 or not result.stdout.strip():
+                return []
+
+            entries = json.loads(result.stdout)
+            needle = clean_query.lower()
+            contacts: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for entry in entries:
+                addr = (entry.get("address") or "").strip()
+                name = (entry.get("name") or "").strip()
+                name_addr = (entry.get("name-addr") or addr).strip()
+                if not addr:
+                    continue
+                if needle and needle not in addr.lower() and needle not in name.lower():
+                    continue
+                key = addr.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                contacts.append(
+                    {
+                        "kind": "contact",
+                        "profile": profile_name,
+                        "name": name or addr,
+                        "address": addr,
+                        "name_addr": name_addr,
+                    }
+                )
+                if len(contacts) >= limit:
+                    break
+            return contacts
+        except Exception:
+            return []
+
+    async def copy_contact_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Copy contact email or name-addr to clipboard"""
+        value = action_context.context_data.get("value", "")
+        if not value:
+            await self.api.notify(ctx, "No contact address to copy")
+            return
+        try:
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.run(["pbcopy"], input=value, text=True, check=True)
+            elif system == "Windows":
+                subprocess.run(["clip"], input=value, text=True, check=True)
+            else:
+                subprocess.run(["xclip", "-selection", "clipboard"], input=value, text=True, check=True)
+            await self.api.notify(ctx, f"Copied: {value}")
+        except Exception as e:
+            await self.api.notify(ctx, f"Failed to copy contact: {str(e)}")
 
     async def open_path_action(self, ctx: Context, action_context: ActionContext) -> None:
         """Open the email in notmuch show"""
@@ -543,20 +632,95 @@ class NotmuchSearchPlugin(Plugin):
             )
             return results
 
+        # Support addr:/contact: (contacts only) and rss: (RSS profile only) prefixes
+        lowered = search_term.lower()
+        contacts_only = False
+        rss_only = False
+        effective_query = search_term
+        if lowered.startswith("addr:"):
+            contacts_only = True
+            effective_query = search_term[5:].strip()
+        elif lowered.startswith("contact:"):
+            contacts_only = True
+            effective_query = search_term[8:].strip()
+        elif lowered.startswith("rss:"):
+            rss_only = True
+            effective_query = search_term[4:].strip()
+
+        target_profiles = self.profiles
+        if rss_only:
+            target_profiles = [
+                p for p in self.profiles
+                if p.get("profile", "").lower() == "rss"
+                or os.path.basename(p.get("notmuch-config", "")).startswith("feeds.")
+            ] or self.profiles
+
         # Calculate per-profile limit
         per_profile_limit = self.max_lines
 
-        # Search in parallel for all profiles
+        # Search in parallel for all target profiles
         all_results = []
+        contact_results = []
 
-        with ThreadPoolExecutor(max_workers=len(self.profiles)) as executor:
-            futures = {executor.submit(self._search_notmuch, profile, search_term, per_profile_limit): profile for profile in self.profiles}
+        with ThreadPoolExecutor(max_workers=max(1, len(target_profiles) * 2)) as executor:
+            msg_futures = {}
+            contact_futures = {}
+            if not contacts_only and effective_query:
+                msg_futures = {
+                    executor.submit(self._search_notmuch, profile, effective_query, per_profile_limit): profile
+                    for profile in target_profiles
+                }
+            if contacts_only or (not rss_only and not self._has_notmuch_prefix(effective_query)):
+                contact_limit = self.max_lines if contacts_only else 3
+                contact_futures = {
+                    executor.submit(self._search_contacts, profile, effective_query, contact_limit): profile
+                    for profile in target_profiles
+                }
 
-            for future in as_completed(futures):
-                profile_results = future.result()
-                all_results.extend(profile_results)
+            for future in as_completed(msg_futures):
+                all_results.extend(future.result())
+            for future in as_completed(contact_futures):
+                contact_results.extend(future.result())
 
-        # Process results
+        dedup_contacts = []
+        seen_addrs: set[str] = set()
+        for c in contact_results:
+            addr_key = c["address"].lower()
+            if addr_key in seen_addrs:
+                continue
+            seen_addrs.add(addr_key)
+            dedup_contacts.append(c)
+
+        max_contacts = self.max_lines if contacts_only else 3
+        for contact in dedup_contacts[:max_contacts]:
+            results.append(
+                Result(
+                    title=f"[Contact · {contact['profile']}] {contact['name']}",
+                    sub_title=contact["address"],
+                    icon=WoxImage(
+                        image_type=WoxImageType.RELATIVE,
+                        image_data="image/app.png",
+                    ),
+                    actions=[
+                        ResultAction(
+                            name="Copy email address",
+                            action=self.copy_contact_action,
+                            is_default=True,
+                            context_data={"value": contact["address"]},
+                        ),
+                        ResultAction(
+                            name="Copy name & email",
+                            action=self.copy_contact_action,
+                            context_data={"value": contact["name_addr"]},
+                        ),
+                    ],
+                )
+            )
+
+        if contacts_only:
+            return results
+
+        # Process message results
         for item in all_results[: self.max_lines]:
             if item.get("error"):
                 results.append(
