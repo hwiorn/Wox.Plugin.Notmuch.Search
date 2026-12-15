@@ -13,15 +13,13 @@ class TestNotmuchSearchPlugin(unittest.IsolatedAsyncioTestCase):
         self.api = MagicMock()
         self.api.notify = AsyncMock()
         self.api.log = AsyncMock()
-        self.api.get_setting = AsyncMock(
-            return_value=json.dumps(
-                {
-                    "notmuch-path": "/usr/local/bin/notmuch",
-                    "wkhtmltopdf-path": "/usr/local/bin/wkhtmltopdf",
-                    "profiles": [{"profile": "Default", "notmuch-config": "~/.notmuch-config"}],
-                }
-            )
-        )
+        settings = {
+            "notmuch_path": "/usr/local/bin/notmuch",
+            "wkhtmltopdf_path": "/usr/local/bin/wkhtmltopdf",
+            "profiles": json.dumps([{"profile": "Default", "notmuch-config": "~/.notmuch-config"}]),
+        }
+        self.api.get_setting = AsyncMock(side_effect=lambda _ctx, key: settings.get(key, ""))
+        self.api.on_setting_changed = AsyncMock()
         with (
             patch("src.main.os.path.isfile", return_value=True),
             patch("src.main.os.access", return_value=True),

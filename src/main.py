@@ -42,27 +42,65 @@ class NotmuchSearchPlugin(Plugin):
         self.wkhtmltopdf_cmd = None
         self.max_lines = 10
 
-        # Load notmuch configuration from settings
+        await self._load_settings(ctx)
+
+        if hasattr(self.api, "on_setting_changed"):
+            try:
+                await self.api.on_setting_changed(ctx, self._on_setting_changed)
+            except Exception:
+                pass
+
+    async def _on_setting_changed(self, ctx: Context, key: str, value: str) -> None:
+        if key in ("notmuch_path", "wkhtmltopdf_path", "profiles", "notmuch_config"):
+            await self._load_settings(ctx)
+
+    async def _load_settings(self, ctx: Context) -> None:
+        notmuch_path_config = ""
+        wkhtmltopdf_path_config = ""
+        profiles: list[dict[str, str]] = []
+
+        # 1. Load structured Wox 2.5.x settings (filePath / table)
         try:
-            config_json = await self.api.get_setting(ctx, "notmuch_config")
-            config = json.loads(config_json)
-
-            notmuch_path_config = config.get("notmuch-path", "")
-            wkhtmltopdf_path_config = config.get("wkhtmltopdf-path", "")
-
-            # Find notmuch command
-            self.notmuch_cmd = self._find_command(notmuch_path_config, "notmuch")
-
-            # Find wkhtmltopdf command
-            self.wkhtmltopdf_cmd = self._find_command(wkhtmltopdf_path_config, "wkhtmltopdf")
-
-            # Load profiles
-            profiles = config.get("profiles", [])
-            # Filter out profiles without notmuch-config
-            self.profiles = [p for p in profiles if p.get("notmuch-config")]
-        except (json.JSONDecodeError, Exception):
-            # If config fails to load, leave defaults (will show error in query)
+            raw_nm = await self.api.get_setting(ctx, "notmuch_path")
+            if isinstance(raw_nm, str):
+                notmuch_path_config = raw_nm.strip()
+        except Exception:
             pass
+
+        try:
+            raw_pdf = await self.api.get_setting(ctx, "wkhtmltopdf_path")
+            if isinstance(raw_pdf, str):
+                wkhtmltopdf_path_config = raw_pdf.strip()
+        except Exception:
+            pass
+
+        try:
+            raw_profiles = await self.api.get_setting(ctx, "profiles")
+            if isinstance(raw_profiles, str) and raw_profiles.strip():
+                parsed = json.loads(raw_profiles)
+                if isinstance(parsed, list):
+                    profiles = [p for p in parsed if isinstance(p, dict) and p.get("notmuch-config")]
+        except Exception:
+            pass
+
+        # 2. Fallback to legacy single JSON `notmuch_config` setting if structured profiles are empty
+        if not profiles:
+            try:
+                config_json = await self.api.get_setting(ctx, "notmuch_config")
+                if isinstance(config_json, str) and config_json.strip():
+                    config = json.loads(config_json)
+                    if isinstance(config, dict):
+                        notmuch_path_config = notmuch_path_config or str(config.get("notmuch-path", ""))
+                        wkhtmltopdf_path_config = wkhtmltopdf_path_config or str(config.get("wkhtmltopdf-path", ""))
+                        legacy_profiles = config.get("profiles", [])
+                        if isinstance(legacy_profiles, list):
+                            profiles = [p for p in legacy_profiles if isinstance(p, dict) and p.get("notmuch-config")]
+            except Exception:
+                pass
+
+        self.notmuch_cmd = self._find_command(notmuch_path_config, "notmuch")
+        self.wkhtmltopdf_cmd = self._find_command(wkhtmltopdf_path_config, "wkhtmltopdf")
+        self.profiles = profiles
 
     def _find_command(self, config_path: str, command_name: str) -> str | None:
         """Find command using configured path or shutil.which

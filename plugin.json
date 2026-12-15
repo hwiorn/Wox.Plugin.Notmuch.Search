@@ -28,17 +28,60 @@
   ],
   "SettingDefinitions": [
     {
-      "Type": "textbox",
+      "Type": "head",
       "Value": {
-        "Key": "notmuch_config",
-        "DefaultValue": "{\n  \"notmuch-path\": \"\",\n  \"wkhtmltopdf-path\": \"\",\n  \"profiles\": [\n    {\n      \"profile\": \"Default\",\n      \"notmuch-config\": \"~/.notmuch-config\"\n    },\n    {\n      \"profile\": \"PersonalMail #1\",\n      \"notmuch-config\": \"~/.personal-mail/personal@gmail.com.notmuch-config\"\n    },\n    {\n      \"profile\": \"BusinessMail #1\",\n      \"notmuch-config\": \"~/.bussiness-mail/timlee@coolcompany.com.notmuch-config\"\n    }\n  ]\n}",
-        "Label": "Notmuch Configuration",
-        "MaxLines": 25,
-        "Tooltip": "Notmuch configuration including command paths and profiles",
-        "Style": {
-          "PaddingRight": 10,
-          "Width": 500
-        }
+        "Content": "Notmuch & PDF Binaries"
+      }
+    },
+    {
+      "Type": "filePath",
+      "IsPlatformSpecific": true,
+      "Value": {
+        "Key": "notmuch_path",
+        "Label": "notmuch Executable",
+        "DefaultValue": "",
+        "Tooltip": "Optional path to notmuch binary. Leave empty for automatic OS/PATH detection."
+      }
+    },
+    {
+      "Type": "filePath",
+      "IsPlatformSpecific": true,
+      "Value": {
+        "Key": "wkhtmltopdf_path",
+        "Label": "wkhtmltopdf Executable (Optional)",
+        "DefaultValue": "",
+        "Tooltip": "Optional path to wkhtmltopdf binary for 'Open mail as PDF' action."
+      }
+    },
+    {
+      "Type": "head",
+      "Value": {
+        "Content": "Notmuch Profiles (Mail & RSS)"
+      }
+    },
+    {
+      "Type": "table",
+      "Value": {
+        "Key": "profiles",
+        "Title": "Notmuch Profiles",
+        "Tooltip": "Each row defines a mail or RSS profile and its notmuch config file.",
+        "DefaultValue": "[{\"profile\":\"Default\",\"notmuch-config\":\"~/.notmuch-config\"}]",
+        "Columns": [
+          {
+            "Key": "profile",
+            "Label": "Profile",
+            "Type": "text",
+            "Width": 160,
+            "Tooltip": "Display name shown in search results (use 'RSS' for RSS feeds)"
+          },
+          {
+            "Key": "notmuch-config",
+            "Label": "Config File",
+            "Type": "filePath",
+            "Width": 380,
+            "Tooltip": "Path to per-account .notmuch-config file"
+          }
+        ]
       }
     }
   ]
