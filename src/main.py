@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import platform
@@ -8,6 +9,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from email import message_from_string
 from email.header import decode_header
+from html.parser import HTMLParser
 from typing import Any
 
 from wox_plugin import (
@@ -24,6 +26,64 @@ from wox_plugin import (
     WoxPreview,
     WoxPreviewType,
 )
+
+
+NOISY_NOTMUCH_TAGS = frozenset(
+    {
+        "attachment",
+        "signed",
+        "encrypted",
+        "passed",
+        "replied",
+        "inbox",
+        "sent",
+        "unread",
+        "new",
+        "draft",
+        "deleted",
+        "killed",
+        "muted",
+        "flagged",
+        "list",
+        "archive",
+    }
+)
+
+
+class _HTMLToTextParser(HTMLParser):
+    """Lightweight HTML-to-plain-text converter that drops style/script/head noise."""
+
+    _SKIP_TAGS = frozenset({"style", "script", "head", "title", "noscript", "svg", "meta", "link"})
+    _BLOCK_TAGS = frozenset({"br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr", "section", "article"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        raw = html.unescape("".join(self._chunks))
+        lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in raw.splitlines()]
+        collapsed = "\n".join(lines)
+        return re.sub(r"\n{3,}", "\n\n", collapsed).strip()
 
 
 class NotmuchSearchPlugin(Plugin):
@@ -166,8 +226,8 @@ class NotmuchSearchPlugin(Plugin):
         # Format the query
         formatted_query = self._format_query(query)
 
-        # Build notmuch command
-        cmd = [self.notmuch_cmd, "--config", config_path, "search", "--limit", str(limit), "--format=text", formatted_query]
+        # Build notmuch command (JSON avoids fragile column-offset parsing)
+        cmd = [self.notmuch_cmd, "--config", config_path, "search", "--limit", str(limit), "--format=json", formatted_query]
         env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
 
         try:
@@ -176,9 +236,46 @@ class NotmuchSearchPlugin(Plugin):
             if result.returncode != 0:
                 return [{"error": True, "profile": profile_name, "message": f"Notmuch search failed: {result.stderr}"}]
 
-            # Parse results
+            stdout = result.stdout.strip()
+            if not stdout:
+                return []
+
+            # Primary: structured JSON output
+            if stdout.startswith("["):
+                try:
+                    items = json.loads(stdout)
+                    results = []
+                    for entry in items:
+                        if not isinstance(entry, dict):
+                            continue
+                        raw_tid = str(entry.get("thread", ""))
+                        thread_id = raw_tid if raw_tid.startswith("thread:") else f"thread:{raw_tid}"
+                        raw_tags = entry.get("tags", [])
+                        tag_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else str(raw_tags).split()
+                        matched = entry.get("matched", "")
+                        total = entry.get("total", "")
+                        count = f"{matched}/{total}" if matched != "" and total != "" else ""
+                        results.append(
+                            {
+                                "error": False,
+                                "profile": profile_name,
+                                "config_path": config_path,
+                                "thread_id": thread_id,
+                                "date": str(entry.get("date_relative", "")),
+                                "count": count,
+                                "sender": str(entry.get("authors", "")),
+                                "subject": str(entry.get("subject", "")) or "(No Subject)",
+                                "tags": " ".join(tag_list),
+                                "tag_list": tag_list,
+                            }
+                        )
+                    return results
+                except json.JSONDecodeError:
+                    pass
+
+            # Fallback: plain text output
             results = []
-            for line in result.stdout.strip().split("\n"):
+            for line in stdout.split("\n"):
                 if not line.strip():
                     continue
 
@@ -253,33 +350,133 @@ class NotmuchSearchPlugin(Plugin):
         except Exception:
             return None
 
+    def _html_to_text(self, html_content: str) -> str:
+        """Convert HTML email body to clean readable plain text."""
+        if not html_content:
+            return ""
+        # Strip HTML comments before parsing so Outlook/MSO conditional blocks vanish cleanly
+        cleaned = re.sub(r"<!--.*?-->", "", html_content, flags=re.DOTALL)
+        parser = _HTMLToTextParser()
+        try:
+            parser.feed(cleaned)
+            parser.close()
+            return parser.get_text()
+        except Exception:
+            text = re.sub(r"<(style|script|head)[^>]*>.*?</\1>", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+            text = re.sub(r"<[^>]+>", " ", text)
+            return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+    def _filter_display_tags(self, raw_tags: str | list[str]) -> tuple[list[str], bool, bool]:
+        """Filter noisy internal notmuch tags, returning (meaningful_tags, is_unread, has_attachment)."""
+        tag_list = raw_tags if isinstance(raw_tags, list) else raw_tags.split()
+        is_unread = "unread" in tag_list
+        has_attachment = "attachment" in tag_list
+        meaningful = [t for t in tag_list if t and t.lower() not in NOISY_NOTMUCH_TAGS]
+        return meaningful[:4], is_unread, has_attachment
+
+    def _collect_parts_from_notmuch_body(self, parts: Any, plain_out: list[str], html_out: list[str]) -> None:
+        """Recursively collect text/plain and text/html bodies from notmuch show JSON."""
+        if isinstance(parts, list):
+            for part in parts:
+                self._collect_parts_from_notmuch_body(part, plain_out, html_out)
+        elif isinstance(parts, dict):
+            ctype = str(parts.get("content-type", "")).lower()
+            content = parts.get("content")
+            if isinstance(content, list):
+                self._collect_parts_from_notmuch_body(content, plain_out, html_out)
+            elif isinstance(content, str) and content.strip():
+                if ctype == "text/plain":
+                    plain_out.append(content.strip())
+                elif ctype == "text/html":
+                    html_out.append(content)
+
+    def _extract_messages_from_thread_json(self, node: Any, out: list[dict[str, Any]]) -> None:
+        """Flatten nested notmuch show --format=json thread structure into message dicts."""
+        if isinstance(node, list):
+            for child in node:
+                self._extract_messages_from_thread_json(child, out)
+        elif isinstance(node, dict) and ("headers" in node or "body" in node):
+            out.append(node)
+
+    def _format_notmuch_json_preview(self, data: Any, max_chars: int = 4000) -> str:
+        """Format clean readable text preview from notmuch show --format=json output."""
+        messages: list[dict[str, Any]] = []
+        self._extract_messages_from_thread_json(data, messages)
+        if not messages:
+            return "(Empty email)"
+
+        # Pick the most relevant message (last matched message, or latest in thread)
+        matched_msgs = [m for m in messages if m.get("match")]
+        msg = matched_msgs[-1] if matched_msgs else messages[-1]
+
+        headers = msg.get("headers") or {}
+        header_lines: list[str] = []
+        for label in ("From", "To", "Date", "Subject"):
+            val = headers.get(label)
+            if val:
+                header_lines.append(f"{label}: {val}")
+
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        self._collect_parts_from_notmuch_body(msg.get("body"), plain_parts, html_parts)
+
+        body_text = "\n\n".join(plain_parts).strip()
+        if not body_text and html_parts:
+            body_text = "\n\n".join(self._html_to_text(h) for h in html_parts).strip()
+        elif body_text and ("<html" in body_text.lower() or "<div" in body_text.lower() or "<table" in body_text.lower()):
+            body_text = self._html_to_text(body_text)
+
+        body_text = re.sub(r"\n{3,}", "\n\n", body_text).strip()
+        if not body_text:
+            body_text = "(표시할 텍스트 본문이 없습니다)"
+
+        preview = "\n".join(header_lines) + "\n" + ("─" * 32) + "\n" + body_text if header_lines else body_text
+        if len(preview) > max_chars:
+            return preview[:max_chars].rstrip() + "\n\n... (truncated)"
+        return preview
+
+    def _clean_text_show_fallback(self, raw: str, max_chars: int = 4000) -> str:
+        """Clean legacy notmuch show --format=text output by stripping control markers and HTML."""
+        # Remove notmuch \x0c control lines (message{, header{, body{, part{, etc.)
+        cleaned_lines = [line for line in raw.splitlines() if not line.startswith("\x0c")]
+        text = "\n".join(cleaned_lines)
+        if "<html" in text.lower() or "<body" in text.lower() or "<div" in text.lower() or "<style" in text.lower():
+            text = self._html_to_text(text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        if len(text) > max_chars:
+            return text[:max_chars].rstrip() + "\n\n... (truncated)"
+        return text
+
     def _get_email_body(self, config_path: str, thread_id: str) -> str:
-        """Get email body text for preview
-
-        Args:
-            config_path: Path to notmuch config
-            thread_id: Thread ID to fetch
-
-        Returns:
-            Email body text (limited to 5000 chars)
-        """
+        """Get clean plain-text email body for preview (HTML & control markers stripped)."""
         if not self.notmuch_cmd:
             return "Notmuch command not found"
 
         try:
-            cmd = [self.notmuch_cmd, "--config", config_path, "show", "--format=text", thread_id]
+            cmd = [
+                self.notmuch_cmd,
+                "--config",
+                config_path,
+                "show",
+                "--format=json",
+                "--body=true",
+                "--include-html",
+                thread_id,
+            ]
             env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, env=env)
 
             if result.returncode != 0:
                 return f"Failed to fetch email: {result.stderr}"
 
-            # Limit to 5000 characters for preview
-            body = result.stdout[:5000]
-            if len(result.stdout) > 5000:
-                body += "\n\n... (truncated)"
+            stdout = result.stdout.strip()
+            if stdout.startswith("["):
+                try:
+                    return self._format_notmuch_json_preview(json.loads(stdout))
+                except json.JSONDecodeError:
+                    pass
 
-            return body
+            return self._clean_text_show_fallback(result.stdout)
         except subprocess.TimeoutExpired:
             return "Email fetch timed out"
         except Exception as e:
@@ -777,17 +974,24 @@ class NotmuchSearchPlugin(Plugin):
                 subject = item["subject"]
                 sender = item["sender"]
                 date = item["date"]
-                tags = item["tags"]
+                raw_tags = item.get("tag_list") or item.get("tags", "")
+                meaningful_tags, is_unread, has_attachment = self._filter_display_tags(raw_tags)
 
-                title = f"[{profile}] {subject}"
+                badges = []
+                if is_unread:
+                    badges.append("●")
+                if has_attachment:
+                    badges.append("📎")
+                badge_prefix = f"{''.join(badges)} " if badges else ""
+                title = f"[{profile}] {badge_prefix}{subject}" if badges else f"[{profile}] {subject}"
 
                 subtitle_parts = []
                 if sender:
-                    subtitle_parts.append(f"From: {sender}")
+                    subtitle_parts.append(sender)
                 if date:
-                    subtitle_parts.append(f"Date: {date}")
-                if tags:
-                    subtitle_parts.append(f"Tags: ({tags})")
+                    subtitle_parts.append(date)
+                if meaningful_tags:
+                    subtitle_parts.append(" ".join(f"#{t}" for t in meaningful_tags))
 
                 sub_title = " | ".join(subtitle_parts)
 
@@ -832,8 +1036,8 @@ class NotmuchSearchPlugin(Plugin):
                     preview_properties["From"] = sender
                 if date:
                     preview_properties["Date"] = date
-                if tags:
-                    preview_properties["Tags"] = tags
+                if meaningful_tags:
+                    preview_properties["Tags"] = ", ".join(meaningful_tags)
 
                 # Create preview
                 preview = WoxPreview(
