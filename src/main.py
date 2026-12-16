@@ -100,7 +100,7 @@ class NotmuchSearchPlugin(Plugin):
         self.profiles = []
         self.notmuch_cmd = None
         self.wkhtmltopdf_cmd = None
-        self.max_lines = 20
+        self.max_lines = 40
 
         await self._load_settings(ctx)
 
@@ -255,6 +255,11 @@ class NotmuchSearchPlugin(Plugin):
                         matched = entry.get("matched", "")
                         total = entry.get("total", "")
                         count = f"{matched}/{total}" if matched != "" and total != "" else ""
+                        raw_ts = entry.get("timestamp", 0)
+                        try:
+                            timestamp = int(raw_ts)
+                        except (TypeError, ValueError):
+                            timestamp = 0
                         results.append(
                             {
                                 "error": False,
@@ -262,6 +267,7 @@ class NotmuchSearchPlugin(Plugin):
                                 "config_path": config_path,
                                 "thread_id": thread_id,
                                 "date": str(entry.get("date_relative", "")),
+                                "timestamp": timestamp,
                                 "count": count,
                                 "sender": str(entry.get("authors", "")),
                                 "subject": str(entry.get("subject", "")) or "(No Subject)",
@@ -890,9 +896,9 @@ class NotmuchSearchPlugin(Plugin):
                 or os.path.basename(p.get("notmuch-config", "")).startswith("feeds.")
             ] or self.profiles
 
-        # Search in parallel for all target profiles, then interleave round-robin so no profile starves another
+        # Search in parallel for all target profiles, then sort globally by rank (newest timestamp first)
         per_profile_limit = self.max_lines
-        msg_buckets: list[list[dict[str, Any]]] = [[] for _ in target_profiles]
+        all_results: list[dict[str, Any]] = []
         contact_results = []
 
         with ThreadPoolExecutor(max_workers=max(1, len(target_profiles) * 2)) as executor:
@@ -900,8 +906,8 @@ class NotmuchSearchPlugin(Plugin):
             contact_futures = {}
             if not contacts_only and effective_query:
                 msg_futures = {
-                    executor.submit(self._search_notmuch, profile, effective_query, per_profile_limit): idx
-                    for idx, profile in enumerate(target_profiles)
+                    executor.submit(self._search_notmuch, profile, effective_query, per_profile_limit): profile
+                    for profile in target_profiles
                 }
             if contacts_only or (not rss_only and not self._has_notmuch_prefix(effective_query)):
                 contact_limit = self.max_lines if contacts_only else 3
@@ -911,17 +917,16 @@ class NotmuchSearchPlugin(Plugin):
                 }
 
             for future in as_completed(msg_futures):
-                idx = msg_futures[future]
-                msg_buckets[idx] = future.result()
+                all_results.extend(future.result())
             for future in as_completed(contact_futures):
                 contact_results.extend(future.result())
 
-        all_results: list[dict[str, Any]] = []
-        max_bucket = max((len(b) for b in msg_buckets), default=0)
-        for row_idx in range(max_bucket):
-            for bucket in msg_buckets:
-                if row_idx < len(bucket):
-                    all_results.append(bucket[row_idx])
+        all_results.sort(
+            key=lambda item: (
+                1 if item.get("error") else 0,
+                -int(item.get("timestamp", 0)),
+            )
+        )
 
         dedup_contacts = []
         seen_addrs: set[str] = set()
@@ -961,8 +966,25 @@ class NotmuchSearchPlugin(Plugin):
         if contacts_only:
             return results
 
+        # Fetch email bodies in parallel for the top results so 40-item previews stay fast
+        top_items = all_results[: self.max_lines]
+        bodies: dict[int, str] = {}
+        body_targets = [(i, item) for i, item in enumerate(top_items) if not item.get("error")]
+        if body_targets:
+            with ThreadPoolExecutor(max_workers=min(8, len(body_targets))) as body_executor:
+                body_futures = {
+                    body_executor.submit(self._get_email_body, item["config_path"], item["thread_id"]): i
+                    for i, item in body_targets
+                }
+                for future in as_completed(body_futures):
+                    idx = body_futures[future]
+                    try:
+                        bodies[idx] = future.result()
+                    except Exception as e:
+                        bodies[idx] = f"Error fetching email body: {str(e)}"
+
         # Process message results
-        for item in all_results[: self.max_lines]:
+        for idx, item in enumerate(top_items):
             if item.get("error"):
                 results.append(
                     Result(
@@ -1027,11 +1049,7 @@ class NotmuchSearchPlugin(Plugin):
                     ),
                 ]
 
-                # Get email body for preview
-                try:
-                    email_body = self._get_email_body(item["config_path"], item["thread_id"])
-                except Exception as e:
-                    email_body = f"Error fetching email body: {str(e)}"
+                email_body = bodies.get(idx, "")
 
                 # Build preview properties
                 preview_properties = {
