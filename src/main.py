@@ -100,7 +100,7 @@ class NotmuchSearchPlugin(Plugin):
         self.profiles = []
         self.notmuch_cmd = None
         self.wkhtmltopdf_cmd = None
-        self.max_lines = 10
+        self.max_lines = 20
 
         await self._load_settings(ctx)
 
@@ -890,11 +890,9 @@ class NotmuchSearchPlugin(Plugin):
                 or os.path.basename(p.get("notmuch-config", "")).startswith("feeds.")
             ] or self.profiles
 
-        # Calculate per-profile limit
+        # Search in parallel for all target profiles, then interleave round-robin so no profile starves another
         per_profile_limit = self.max_lines
-
-        # Search in parallel for all target profiles
-        all_results = []
+        msg_buckets: list[list[dict[str, Any]]] = [[] for _ in target_profiles]
         contact_results = []
 
         with ThreadPoolExecutor(max_workers=max(1, len(target_profiles) * 2)) as executor:
@@ -902,8 +900,8 @@ class NotmuchSearchPlugin(Plugin):
             contact_futures = {}
             if not contacts_only and effective_query:
                 msg_futures = {
-                    executor.submit(self._search_notmuch, profile, effective_query, per_profile_limit): profile
-                    for profile in target_profiles
+                    executor.submit(self._search_notmuch, profile, effective_query, per_profile_limit): idx
+                    for idx, profile in enumerate(target_profiles)
                 }
             if contacts_only or (not rss_only and not self._has_notmuch_prefix(effective_query)):
                 contact_limit = self.max_lines if contacts_only else 3
@@ -913,9 +911,17 @@ class NotmuchSearchPlugin(Plugin):
                 }
 
             for future in as_completed(msg_futures):
-                all_results.extend(future.result())
+                idx = msg_futures[future]
+                msg_buckets[idx] = future.result()
             for future in as_completed(contact_futures):
                 contact_results.extend(future.result())
+
+        all_results: list[dict[str, Any]] = []
+        max_bucket = max((len(b) for b in msg_buckets), default=0)
+        for row_idx in range(max_bucket):
+            for bucket in msg_buckets:
+                if row_idx < len(bucket):
+                    all_results.append(bucket[row_idx])
 
         dedup_contacts = []
         seen_addrs: set[str] = set()
