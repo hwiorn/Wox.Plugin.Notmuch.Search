@@ -159,7 +159,10 @@ class NotmuchSearchPlugin(Plugin):
                 pass
 
         self.notmuch_cmd = self._find_command(notmuch_path_config, "notmuch")
-        self.wkhtmltopdf_cmd = self._find_command(wkhtmltopdf_path_config, "wkhtmltopdf")
+        self.wkhtmltopdf_cmd = (
+            self._find_command(wkhtmltopdf_path_config, "weasyprint")
+            or self._find_command(wkhtmltopdf_path_config, "wkhtmltopdf")
+        )
         self.profiles = profiles
 
     def _find_command(self, config_path: str, command_name: str) -> str | None:
@@ -773,38 +776,40 @@ class NotmuchSearchPlugin(Plugin):
         return cleaned
 
     def _html2pdf(self, infile: str, outfile: str) -> tuple[bool, str]:
-        """Convert HTML file to PDF using wkhtmltopdf
+        """Convert HTML file to PDF using weasyprint or wkhtmltopdf.
 
         Returns:
             Tuple of (success, error_message)
         """
         if not self.wkhtmltopdf_cmd:
-            return False, "wkhtmltopdf command not found"
+            return False, "weasyprint/wkhtmltopdf command not found"
+
+        tool_name = os.path.basename(self.wkhtmltopdf_cmd).lower()
+        if tool_name.startswith("weasyprint"):
+            cmd = [self.wkhtmltopdf_cmd, infile, outfile]
+        else:
+            cmd = [
+                self.wkhtmltopdf_cmd,
+                "--quiet",
+                "--enable-local-file-access",
+                "--encoding",
+                "utf-8",
+                infile,
+                outfile,
+            ]
 
         try:
-            result = subprocess.run(
-                [
-                    self.wkhtmltopdf_cmd,
-                    "--quiet",
-                    "--enable-local-file-access",
-                    "--encoding",
-                    "utf-8",
-                    infile,
-                    outfile,
-                ],
-                capture_output=True,
-                timeout=30.0,
-            )
+            result = subprocess.run(cmd, capture_output=True, timeout=30.0)
 
             if result.returncode == 0:
                 return True, ""
             else:
                 error_msg = result.stderr.decode("utf-8", errors="ignore") if result.stderr else "Unknown error"
-                return False, f"wkhtmltopdf failed: {error_msg}"
+                return False, f"{tool_name} failed: {error_msg}"
         except subprocess.TimeoutExpired:
-            return False, "wkhtmltopdf timed out after 30 seconds"
+            return False, f"{tool_name} timed out after 30 seconds"
         except Exception as e:
-            return False, f"wkhtmltopdf error: {str(e)}"
+            return False, f"{tool_name} error: {str(e)}"
 
     def _decode_header(self, header_value: str) -> str:
         """Decode email header that might be encoded"""
