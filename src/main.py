@@ -453,6 +453,142 @@ class NotmuchSearchPlugin(Plugin):
             return text[:max_chars].rstrip() + "\n\n... (truncated)"
         return text
 
+    def _collect_attachments_from_parts(self, parts: Any, message_id: str, out: list[dict[str, Any]]) -> None:
+        """Recursively collect attachment descriptors from notmuch show JSON parts."""
+        if isinstance(parts, list):
+            for part in parts:
+                self._collect_attachments_from_parts(part, message_id, out)
+        elif isinstance(parts, dict):
+            filename = parts.get("filename")
+            disposition = str(parts.get("content-disposition", "")).lower()
+            ctype = str(parts.get("content-type", "")).lower()
+            if filename or disposition == "attachment":
+                out.append(
+                    {
+                        "id": parts.get("id"),
+                        "filename": str(filename or f"attachment-{parts.get('id', len(out) + 1)}"),
+                        "content_type": ctype,
+                        "content_length": int(parts.get("content-length") or 0),
+                        "message_id": message_id,
+                    }
+                )
+            content = parts.get("content")
+            if isinstance(content, list):
+                self._collect_attachments_from_parts(content, message_id, out)
+
+    def _get_email_details(self, config_path: str, thread_id: str) -> dict[str, Any]:
+        """Get plain-text email preview body and attachment list from notmuch show JSON."""
+        if not self.notmuch_cmd:
+            return {"body": "Notmuch command not found", "attachments": []}
+        try:
+            cmd = [
+                self.notmuch_cmd,
+                "--config",
+                config_path,
+                "show",
+                "--format=json",
+                "--body=true",
+                "--include-html",
+                thread_id,
+            ]
+            env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, env=env)
+            if result.returncode != 0:
+                return {"body": f"Failed to fetch email: {result.stderr}", "attachments": []}
+            stdout = result.stdout.strip()
+            if stdout.startswith("["):
+                data = json.loads(stdout)
+                messages: list[dict[str, Any]] = []
+                self._extract_messages_from_thread_json(data, messages)
+                attachments: list[dict[str, Any]] = []
+                seen_att: set[tuple[str, Any]] = set()
+                for m in messages:
+                    mid = str(m.get("id") or "")
+                    found_local: list[dict[str, Any]] = []
+                    self._collect_attachments_from_parts(m.get("body"), mid, found_local)
+                    for att in found_local:
+                        key = (att["message_id"], att["id"])
+                        if key not in seen_att:
+                            seen_att.add(key)
+                            attachments.append(att)
+                return {
+                    "body": self._format_notmuch_json_preview(data),
+                    "attachments": attachments,
+                }
+            return {"body": self._clean_text_show_fallback(stdout), "attachments": []}
+        except Exception as e:
+            return {"body": f"Error: {str(e)}", "attachments": []}
+
+    def _render_email_pdf_cached(self, config_path: str, thread_id: str) -> str | None:
+        """Render an email thread to a cached PDF file for Wox FILE preview."""
+        if not self.wkhtmltopdf_cmd or not thread_id or not config_path:
+            return None
+        cache_dir = "/tmp/wox-notmuch-pdf-cache"
+        os.makedirs(cache_dir, exist_ok=True)
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]", "_", thread_id)
+        pdf_path = os.path.join(cache_dir, f"{safe_id}.pdf")
+        if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 512:
+            return pdf_path
+
+        email_data = self._extract_email_html(config_path, thread_id)
+        if not email_data:
+            return None
+        html_content, _ = email_data
+        temp_html = ""
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".html", delete=False, encoding="utf-8") as f:
+                f.write(html_content)
+                temp_html = f.name
+            ok, _err = self._html2pdf(temp_html, pdf_path)
+            return pdf_path if (ok and os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 0) else None
+        except Exception:
+            return None
+        finally:
+            if temp_html and os.path.exists(temp_html):
+                try:
+                    os.unlink(temp_html)
+                except Exception:
+                    pass
+
+    async def open_attachment_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Extract and open a specific email attachment via notmuch show --part."""
+        config_path = action_context.context_data.get("config_path", "")
+        message_id = action_context.context_data.get("message_id", "")
+        part_id = action_context.context_data.get("part_id")
+        filename = action_context.context_data.get("filename", "attachment")
+        if not self.notmuch_cmd or not config_path or not message_id or part_id is None:
+            await self.api.notify(ctx, "Attachment metadata incomplete")
+            return
+        att_dir = "/tmp/wox-notmuch-attachments"
+        os.makedirs(att_dir, exist_ok=True)
+        safe_name = os.path.basename(filename).replace("/", "_")
+        out_path = os.path.join(att_dir, f"{re.sub(r'[^a-zA-Z0-9._-]', '_', message_id[:16])}_{part_id}_{safe_name}")
+        try:
+            cmd = [
+                self.notmuch_cmd,
+                "--config",
+                config_path,
+                "show",
+                "--format=raw",
+                f"--part={part_id}",
+                f"id:{message_id}",
+            ]
+            res = subprocess.run(cmd, capture_output=True, timeout=15.0)
+            if res.returncode != 0 or not res.stdout:
+                await self.api.notify(ctx, f"Failed extracting attachment: {safe_name}")
+                return
+            with open(out_path, "wb") as f:
+                f.write(res.stdout)
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.Popen(["open", out_path])
+            elif system == "Linux":
+                subprocess.Popen(["xdg-open", out_path])
+            else:
+                os.startfile(out_path)
+        except Exception as e:
+            await self.api.notify(ctx, f"Attachment open error: {str(e)}")
+
     def _get_email_body(self, config_path: str, thread_id: str) -> str:
         """Get clean plain-text email body for preview (HTML & control markers stripped)."""
         if not self.notmuch_cmd:
@@ -982,22 +1118,33 @@ class NotmuchSearchPlugin(Plugin):
         if contacts_only:
             return results
 
-        # Fetch email bodies in parallel for the top results so 40-item previews stay fast
+        # Fetch email details (body + attachments) and cached PDF previews in parallel
         top_items = all_results[: self.max_lines]
-        bodies: dict[int, str] = {}
+        details_map: dict[int, dict[str, Any]] = {}
+        pdf_map: dict[int, str | None] = {}
         body_targets = [(i, item) for i, item in enumerate(top_items) if not item.get("error")]
         if body_targets:
-            with ThreadPoolExecutor(max_workers=min(8, len(body_targets))) as body_executor:
-                body_futures = {
-                    body_executor.submit(self._get_email_body, item["config_path"], item["thread_id"]): i
+            with ThreadPoolExecutor(max_workers=min(8, len(body_targets) * 2)) as body_executor:
+                detail_futures = {
+                    body_executor.submit(self._get_email_details, item["config_path"], item["thread_id"]): i
                     for i, item in body_targets
                 }
-                for future in as_completed(body_futures):
-                    idx = body_futures[future]
+                pdf_futures = {
+                    body_executor.submit(self._render_email_pdf_cached, item["config_path"], item["thread_id"]): i
+                    for i, item in body_targets[:8]
+                }
+                for future in as_completed(detail_futures):
+                    idx = detail_futures[future]
                     try:
-                        bodies[idx] = future.result()
+                        details_map[idx] = future.result()
                     except Exception as e:
-                        bodies[idx] = f"Error fetching email body: {str(e)}"
+                        details_map[idx] = {"body": f"Error fetching email body: {str(e)}", "attachments": []}
+                for future in as_completed(pdf_futures):
+                    idx = pdf_futures[future]
+                    try:
+                        pdf_map[idx] = future.result()
+                    except Exception:
+                        pdf_map[idx] = None
 
         # Process message results
         for idx, item in enumerate(top_items):
@@ -1020,11 +1167,16 @@ class NotmuchSearchPlugin(Plugin):
                 date = item["date"]
                 raw_tags = item.get("tag_list") or item.get("tags", "")
                 meaningful_tags, is_unread, has_attachment = self._filter_display_tags(raw_tags)
+                detail = details_map.get(idx, {"body": "", "attachments": []})
+                attachments = detail.get("attachments") or []
+                att_count = len(attachments)
 
                 badges = []
                 if is_unread:
                     badges.append("●")
-                if has_attachment:
+                if att_count > 0:
+                    badges.append(f"📎{att_count}")
+                elif has_attachment:
                     badges.append("📎")
                 badge_prefix = f"{''.join(badges)} " if badges else ""
                 title = f"[{profile}] {badge_prefix}{subject}" if badges else f"[{profile}] {subject}"
@@ -1034,6 +1186,11 @@ class NotmuchSearchPlugin(Plugin):
                     subtitle_parts.append(sender)
                 if date:
                     subtitle_parts.append(date)
+                if att_count > 0:
+                    att_names = ", ".join(a["filename"] for a in attachments[:2])
+                    if att_count > 2:
+                        att_names += f" +{att_count - 2}"
+                    subtitle_parts.append(f"첨부 {att_count}개 ({att_names})")
                 if meaningful_tags:
                     subtitle_parts.append(" ".join(f"#{t}" for t in meaningful_tags))
 
@@ -1054,18 +1211,32 @@ class NotmuchSearchPlugin(Plugin):
                         context_data=action_context_data,
                     ),
                     ResultAction(
-                        name="Copy path",
-                        action=self.copy_path_action,
-                        context_data=action_context_data,
-                    ),
-                    ResultAction(
                         name="Open mail as PDF",
                         action=self.open_mail_as_pdf_action,
                         context_data=action_context_data,
                     ),
+                    ResultAction(
+                        name="Copy path",
+                        action=self.copy_path_action,
+                        context_data=action_context_data,
+                    ),
                 ]
+                for att in attachments[:5]:
+                    actions.append(
+                        ResultAction(
+                            name=f"Open attachment: {att['filename']}",
+                            action=self.open_attachment_action,
+                            context_data={
+                                "config_path": item["config_path"],
+                                "message_id": att["message_id"],
+                                "part_id": att["id"],
+                                "filename": att["filename"],
+                            },
+                        )
+                    )
 
-                email_body = bodies.get(idx, "")
+                email_body = detail.get("body", "")
+                pdf_preview_path = pdf_map.get(idx)
 
                 # Build preview properties
                 preview_properties = {
@@ -1076,15 +1247,24 @@ class NotmuchSearchPlugin(Plugin):
                     preview_properties["From"] = sender
                 if date:
                     preview_properties["Date"] = date
+                if att_count > 0:
+                    preview_properties["Attachments"] = f"{att_count}개: " + ", ".join(a["filename"] for a in attachments)
                 if meaningful_tags:
                     preview_properties["Tags"] = ", ".join(meaningful_tags)
 
-                # Create preview
-                preview = WoxPreview(
-                    preview_type=WoxPreviewType.TEXT,
-                    preview_data=email_body,
-                    preview_properties=preview_properties,
-                )
+                # Prefer rendered PDF file preview when available, fallback to clean plain text
+                if pdf_preview_path and os.path.isfile(pdf_preview_path):
+                    preview = WoxPreview(
+                        preview_type=WoxPreviewType.FILE,
+                        preview_data=pdf_preview_path,
+                        preview_properties=preview_properties,
+                    )
+                else:
+                    preview = WoxPreview(
+                        preview_type=WoxPreviewType.TEXT,
+                        preview_data=email_body,
+                        preview_properties=preview_properties,
+                    )
 
                 # Create result with explicit rank score so Wox preserves sorted order
                 result = Result(
