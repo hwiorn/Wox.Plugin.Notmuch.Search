@@ -921,9 +921,23 @@ class NotmuchSearchPlugin(Plugin):
             for future in as_completed(contact_futures):
                 contact_results.extend(future.result())
 
+        q_terms = [t.lower() for t in re.split(r"\s+", effective_query.strip()) if len(t) >= 2 and ":" not in t and not t.startswith("-")]
+
+        def _msg_relevance(item: dict[str, Any]) -> int:
+            if item.get("error") or not q_terms:
+                return 0
+            subj = str(item.get("subject", "")).lower()
+            sndr = str(item.get("sender", "")).lower()
+            if all(t in subj for t in q_terms):
+                return 2
+            if any(t in subj or t in sndr for t in q_terms):
+                return 1
+            return 0
+
         all_results.sort(
             key=lambda item: (
                 1 if item.get("error") else 0,
+                -_msg_relevance(item),
                 -int(item.get("timestamp", 0)),
             )
         )
@@ -938,11 +952,13 @@ class NotmuchSearchPlugin(Plugin):
             dedup_contacts.append(c)
 
         max_contacts = self.max_lines if contacts_only else 3
-        for contact in dedup_contacts[:max_contacts]:
+        contact_base_score = 1100.0 if contacts_only else 850.0
+        for c_idx, contact in enumerate(dedup_contacts[:max_contacts]):
             results.append(
                 Result(
                     title=f"[Contact · {contact['profile']}] {contact['name']}",
                     sub_title=contact["address"],
+                    score=max(1.0, contact_base_score - c_idx * 5.0),
                     icon=WoxImage(
                         image_type=WoxImageType.RELATIVE,
                         image_data="image/app.png",
@@ -1070,10 +1086,11 @@ class NotmuchSearchPlugin(Plugin):
                     preview_properties=preview_properties,
                 )
 
-                # Create result
+                # Create result with explicit rank score so Wox preserves sorted order
                 result = Result(
                     title=title,
                     sub_title=sub_title,
+                    score=max(1.0, 1000.0 - idx * 5.0),
                     icon=WoxImage(
                         image_type=WoxImageType.RELATIVE,
                         image_data="image/app.png",
